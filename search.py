@@ -4,12 +4,12 @@ import ssl
 import urllib.parse
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 from datetime import datetime
 
 SEEN_FILE = "seen_jobs.json"
-AUTO_OPEN_BROWSER_LINKS = False  # Set to True if he wants the 24h searches to open in Safari/Chrome
+AUTO_OPEN_BROWSER_LINKS = False  # Set to True to auto-open 24h search tabs in his browser
 
-# Keywords tailored to his background (case-insensitive)
 REQUIRED_TECH = ["java", "sql"]
 ROLE_KEYWORDS = [
     "integration",
@@ -25,14 +25,14 @@ ROLE_KEYWORDS = [
     "edi",
     "hl7",
     "database",
+    "software engineer",
 ]
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/json",
+    "Accept": "application/json, application/xml, text/xml, */*",
 }
 
-# Prevents macOS Python SSL certificate verification errors on public feeds
 SSL_CONTEXT = ssl._create_unverified_context()
 
 
@@ -48,11 +48,10 @@ def save_seen(seen_ids):
         json.dump(sorted(seen_ids), f, indent=2)
 
 
-def fetch_json(url):
+def fetch_text(url):
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=20, context=SSL_CONTEXT) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw)
+        return resp.read().decode("utf-8", errors="replace")
 
 
 def matches_profile(title, description):
@@ -63,8 +62,8 @@ def matches_profile(title, description):
 
 
 def check_remotive():
-    url = "https://remotive.com"
-    data = fetch_json(url)
+    endpoint = urllib.parse.urljoin("https://remotive.com", "/api/remote-jobs")
+    data = json.loads(fetch_text(endpoint))
     results = []
     for job in data.get("jobs", []):
         title = job.get("title", "")
@@ -83,8 +82,8 @@ def check_remotive():
 
 
 def check_jobicy():
-    url = "https://jobicy.com"
-    data = fetch_json(url)
+    endpoint = urllib.parse.urljoin("https://jobicy.com", "/api/v2/remote-jobs?count=50")
+    data = json.loads(fetch_text(endpoint))
     results = []
     for job in data.get("jobs", []):
         title = job.get("jobTitle", "")
@@ -107,8 +106,8 @@ def check_jobicy():
 
 
 def check_himalayas():
-    url = "https://himalayas.app"
-    data = fetch_json(url)
+    endpoint = urllib.parse.urljoin("https://himalayas.app", "/jobs/api?limit=50")
+    data = json.loads(fetch_text(endpoint))
     results = []
     for job in data.get("jobs", []):
         title = job.get("title", "")
@@ -127,11 +126,38 @@ def check_himalayas():
     return results
 
 
+def check_wwr_rss():
+    endpoint = urllib.parse.urljoin(
+        "https://weworkremotely.com",
+        "/categories/remote-back-end-programming-jobs.rss",
+    )
+    xml_text = fetch_text(endpoint)
+    root = ET.fromstring(xml_text)
+    results = []
+    for item in root.findall("./channel/item"):
+        title = item.findtext("title", "")
+        desc = item.findtext("description", "")
+        link = item.findtext("link", "")
+        guid = item.findtext("guid", link)
+        if matches_profile(title, desc):
+            results.append({
+                "id": f"wwr-{guid}",
+                "source": "WeWorkRemotely",
+                "title": title,
+                "company": title.split(":")[0].strip() if ":" in title else "See link",
+                "location": "Remote",
+                "salary": "Not listed",
+                "url": link,
+            })
+    return results
+
+
 def build_search_links():
     return [
         (
             "Indeed (Last 24h - Remote Integration Java SQL)",
-            "https://indeed.com?" + urllib.parse.urlencode({
+            urllib.parse.urljoin("https://indeed.com", "/jobs?")
+            + urllib.parse.urlencode({
                 "q": "integration engineer java sql",
                 "l": "Remote",
                 "fromage": "1",
@@ -139,7 +165,8 @@ def build_search_links():
         ),
         (
             "Indeed (Last 24h - Remote SQL Integration)",
-            "https://indeed.com?" + urllib.parse.urlencode({
+            urllib.parse.urljoin("https://indeed.com", "/jobs?")
+            + urllib.parse.urlencode({
                 "q": "sql integration",
                 "l": "Remote",
                 "fromage": "1",
@@ -147,7 +174,8 @@ def build_search_links():
         ),
         (
             "Dice (Last 24h - Remote Java SQL Integration)",
-            "https://dice.com?" + urllib.parse.urlencode({
+            urllib.parse.urljoin("https://dice.com", "/jobs?")
+            + urllib.parse.urlencode({
                 "q": "integration java sql",
                 "filters.workplaceTypes": "Remote",
                 "filters.postedDate": "ONE",
@@ -155,7 +183,8 @@ def build_search_links():
         ),
         (
             "LinkedIn (Last 24h - Remote Integration Engineer)",
-            "https://linkedin.com?" + urllib.parse.urlencode({
+            urllib.parse.urljoin("https://linkedin.com", "/jobs/search/?")
+            + urllib.parse.urlencode({
                 "keywords": "integration engineer java sql",
                 "f_WT": "2",
                 "f_TPR": "r86400",
@@ -169,13 +198,15 @@ def main():
     seen = load_seen()
     all_jobs = []
 
-    for fetcher in (check_remotive, check_jobicy, check_himalayas):
+    for fetcher in (check_remotive, check_jobicy, check_himalayas, check_wwr_rss):
         try:
             found = fetcher()
+            print(f"[OK] {fetcher.__name__}: {len(found)} matching role(s) scanned")
             all_jobs.extend(found)
         except Exception as e:
             print(f"[Warning] Feed error in {fetcher.__name__}: {e}")
 
+    print()
     new_jobs = [j for j in all_jobs if j["id"] not in seen]
 
     if not new_jobs:
@@ -191,7 +222,7 @@ def main():
     save_seen(seen)
 
     links = build_search_links()
-    print("\n--- 1-CLICK 24-HOUR BOARD SEARCHES ---")
+    print("--- 1-CLICK 24-HOUR BOARD SEARCHES ---")
     for label, link in links:
         print(f"• {label}:\n  {link}")
         if AUTO_OPEN_BROWSER_LINKS:
